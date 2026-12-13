@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, FromRequest, State, WebSocketUpgrade},
+    extract::{ws::Message as WsMessage, ConnectInfo, FromRequest, State, WebSocketUpgrade},
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware,
     response::{IntoResponse, Json},
     routing::{get, post, put},
     Router,
 };
+use futures_util::{future::ready, SinkExt, StreamExt};
 use serde_json::json;
 use tower::ServiceExt;
 use tower_http::classify::{
@@ -114,6 +115,8 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/",
     // NIP-11 relay info — exact path
     "/info",
+    // NIP-AB device pairing WebSocket (unauthenticated ephemeral handshake)
+    "/pair",
     // NIP-05 — exact path
     "/.well-known/nostr.json",
     // K8s / health probes (no auth) — exact paths
@@ -589,7 +592,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let mut merged = api_router
         .merge(media_router)
         .merge(git_router)
-        .merge(git_policy_router);
+        .merge(git_policy_router)
+        .merge(build_pair_router());
     for optional in [accessory_router, admin_router].into_iter().flatten() {
         merged = merged.merge(optional);
     }
@@ -672,6 +676,49 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(build_cors_layer(&state.config.cors_origins))
         // Outside all rejection-producing layers, including the API body limit.
         .layer(middleware::from_fn(api::operator::no_store_policy_response))
+}
+
+/// Ephemeral in-memory NIP-AB device pairing WebSocket route (`/pair`).
+fn build_pair_router() -> Router {
+    let pair_relay = Arc::new(buzz_pair_relay::Relay::new());
+    Router::new()
+        .route("/pair", get(pair_ws_handler))
+        .with_state(pair_relay)
+}
+
+async fn pair_ws_handler(
+    State(pair_relay): State<Arc<buzz_pair_relay::Relay>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let Some(guard) = pair_relay.try_acquire_conn() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_frame_size(buzz_pair_relay::MAX_FRAME_SIZE)
+        .max_message_size(buzz_pair_relay::MAX_FRAME_SIZE)
+        .on_upgrade(move |socket| async move {
+            let (sink, source) = socket.split();
+            let mapped_sink = sink.with(|frame: buzz_pair_relay::WsFrame| {
+                let msg = match frame {
+                    buzz_pair_relay::WsFrame::Text(s) => WsMessage::Text(s.into()),
+                    buzz_pair_relay::WsFrame::Binary(b) => WsMessage::Binary(b.into()),
+                    buzz_pair_relay::WsFrame::Ping(d) => WsMessage::Ping(d.into()),
+                    buzz_pair_relay::WsFrame::Pong(d) => WsMessage::Pong(d.into()),
+                    buzz_pair_relay::WsFrame::Close => WsMessage::Close(None),
+                };
+                ready(Ok::<_, axum::Error>(msg))
+            });
+            let mapped_source = source.map(|res| {
+                res.map(|msg| match msg {
+                    WsMessage::Text(t) => buzz_pair_relay::WsFrame::Text(t.to_string()),
+                    WsMessage::Binary(b) => buzz_pair_relay::WsFrame::Binary(b.to_vec()),
+                    WsMessage::Ping(d) => buzz_pair_relay::WsFrame::Ping(d.to_vec()),
+                    WsMessage::Pong(d) => buzz_pair_relay::WsFrame::Pong(d.to_vec()),
+                    WsMessage::Close(_) => buzz_pair_relay::WsFrame::Close,
+                })
+            });
+            buzz_pair_relay::handle_ws_stream(guard, mapped_sink, mapped_source).await;
+        })
+        .into_response()
 }
 
 type MakeHttpSpan = fn(&Request<Body>) -> tracing::Span;
@@ -3951,6 +3998,11 @@ mod tests {
     fn exempt_paths_are_recognized() {
         // Root exact match
         assert!(is_exempt("/"), "/ must be exempt (WS + NIP-11)");
+        assert!(is_exempt("/pair"), "/pair must be exempt (NIP-AB pairing WS)");
+        assert!(
+            !is_exempt("/pair-extra"),
+            "/pair-extra must NOT match /pair"
+        );
         assert!(!is_exempt("/events"), "POST /events must NOT be exempt");
         // Exact-match entries must not bleed into adjacent paths
         assert!(
@@ -5303,5 +5355,82 @@ mod tests {
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(verifier.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn pair_route_forwards_signed_pairing_event() {
+        use base64::Engine as _;
+        use futures_util::StreamExt as _;
+        use tower::ServiceExt as _;
+
+        // Non-WebSocket GET /pair must be rejected by the WebSocketUpgrade extractor.
+        let non_ws_resp = build_pair_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/pair")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_ws_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_pair_router()).await.unwrap();
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let url = format!("ws://{addr}/pair");
+            let (rx_ws, _) = connect_async(&url).await.unwrap();
+            let (mut rx_sink, mut rx_stream) = rx_ws.split();
+            let (tx_ws, _) = connect_async(&url).await.unwrap();
+            let (mut tx_sink, mut tx_stream) = tx_ws.split();
+
+            let receiver = nostr::Keys::generate();
+            let receiver_hex = receiver.public_key().to_hex();
+            let sender = nostr::Keys::generate();
+
+            let req_msg = serde_json::json!([
+                "REQ",
+                "sub1",
+                { "kinds": [24134], "#p": [receiver_hex] }
+            ])
+            .to_string();
+            rx_sink.send(Message::Text(req_msg.into())).await.unwrap();
+
+            let eose_raw = rx_stream.next().await.unwrap().unwrap().into_text().unwrap();
+            let eose: serde_json::Value = serde_json::from_str(&eose_raw).unwrap();
+            assert_eq!(eose, serde_json::json!(["EOSE", "sub1"]));
+
+            let mut nip44_bytes = vec![0x02u8];
+            nip44_bytes.extend_from_slice(&[0u8; 98]);
+            let valid_nip44_b64 = base64::engine::general_purpose::STANDARD.encode(nip44_bytes);
+
+            let ev = nostr::EventBuilder::new(nostr::Kind::Custom(24134), valid_nip44_b64)
+                .tag(nostr::Tag::parse(["p", &receiver_hex]).unwrap())
+                .sign_with_keys(&sender)
+                .unwrap();
+            let ev_id = ev.id.to_hex();
+
+            let ev_msg = serde_json::json!(["EVENT", ev]).to_string();
+            tx_sink.send(Message::Text(ev_msg.into())).await.unwrap();
+
+            let ok_raw = tx_stream.next().await.unwrap().unwrap().into_text().unwrap();
+            let ok: serde_json::Value = serde_json::from_str(&ok_raw).unwrap();
+            assert_eq!(ok, serde_json::json!(["OK", ev_id, true, ""]));
+
+            let delivered_raw = rx_stream.next().await.unwrap().unwrap().into_text().unwrap();
+            let delivered: serde_json::Value = serde_json::from_str(&delivered_raw).unwrap();
+            assert_eq!(delivered[0], "EVENT");
+            assert_eq!(delivered[1], "sub1");
+            assert_eq!(delivered[2]["id"], ev_id);
+        })
+        .await;
+
+        server.abort();
+        result.unwrap();
     }
 }
