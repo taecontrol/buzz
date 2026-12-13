@@ -53,7 +53,7 @@ async fn require_localhost(req: Request<Body>, next: Next) -> Response {
     let is_loopback = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().is_loopback())
+        .map(|ci| ci.0.ip().to_canonical().is_loopback())
         .unwrap_or(false);
 
     if !is_loopback {
