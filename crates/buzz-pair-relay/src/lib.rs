@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{future::ready, Sink, SinkExt, Stream, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
@@ -42,6 +42,7 @@ use hyper::header::{
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper::upgrade::Upgraded;
 use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
@@ -66,8 +67,6 @@ const KIND_PAIR: u64 = 24134;
 /// Max WebSocket frame/message size. NIP-AB handshake payloads are small
 /// (ephemeral pubkeys + encrypted session data), well under 4 KiB.
 const MAX_FRAME: usize = 4096;
-/// Maximum WebSocket frame/message size accepted by the pairing relay.
-pub const MAX_FRAME_SIZE: usize = MAX_FRAME;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_MSG_MAX: u32 = 20;
 const RATE_EVENT_MAX: u32 = 10;
@@ -220,31 +219,9 @@ impl Relay {
     fn remove_sub(&self, conn_id: u64) {
         self.subs.lock().retain(|s| s.conn_id != conn_id);
     }
-
-    /// Reserve a bounded connection slot on this pairing relay.
-    ///
-    /// Dropping the returned [`ConnGuard`] releases the slot and unregisters any
-    /// active subscription associated with the connection.
-    pub fn try_acquire_conn(self: &Arc<Self>) -> Option<ConnGuard> {
-        if self.conn_count.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
-            self.conn_count.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        }
-        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        eprintln!(
-            "conn opened conn_id={} active={}",
-            conn_id,
-            self.conn_count.load(Ordering::Relaxed)
-        );
-        Some(ConnGuard {
-            relay: Arc::clone(self),
-            conn_id,
-        })
-    }
 }
 
-/// RAII guard for an acquired connection slot on [`Relay`].
-pub struct ConnGuard {
+struct ConnGuard {
     relay: Arc<Relay>,
     conn_id: u64,
 }
@@ -620,33 +597,18 @@ fn decode_hex64(s: &str) -> Option<[u8; 64]> {
     Some(out)
 }
 
-/// Transport-agnostic WebSocket frame used to embed the pairing relay inside another server.
-#[derive(Debug)]
-pub enum WsFrame {
-    Text(String),
-    Binary(Vec<u8>),
-    Ping(Vec<u8>),
-    Pong(Vec<u8>),
-    Close,
-}
+type WsSink = futures_util::stream::SplitSink<WebSocketStream<TokioIo<Upgraded>>, Message>;
 
-async fn writer_task<S, E>(
-    mut sink: S,
-    mut rx: mpsc::Receiver<OutMsg>,
-    cancel: CancellationToken,
-) where
-    S: Sink<WsFrame, Error = E> + Unpin + Send + 'static,
-    E: Send + 'static,
-{
+async fn writer_task(mut sink: WsSink, mut rx: mpsc::Receiver<OutMsg>, cancel: CancellationToken) {
     loop {
         let msg = tokio::select! {
             _ = cancel.cancelled() => break,
             m = rx.recv() => match m { Some(m) => m, None => break },
         };
         let ws_msg = match msg {
-            OutMsg::Text(s) => WsFrame::Text(s),
-            OutMsg::Pong(d) => WsFrame::Pong(d),
-            OutMsg::Close => WsFrame::Close,
+            OutMsg::Text(s) => Message::Text(s.into()),
+            OutMsg::Pong(d) => Message::Pong(d.into()),
+            OutMsg::Close => Message::Close(None),
         };
         let result = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -660,16 +622,12 @@ async fn writer_task<S, E>(
     }
 }
 
-/// Drive one NIP-AB pairing session over a transport-agnostic WebSocket sink and stream.
-pub async fn handle_ws_stream<S, R, SE, RE>(guard: ConnGuard, sink: S, mut source: R)
-where
-    S: Sink<WsFrame, Error = SE> + Unpin + Send + 'static,
-    R: Stream<Item = Result<WsFrame, RE>> + Unpin + Send,
-    SE: Send + 'static,
-{
-    let relay = Arc::clone(&guard.relay);
-    let conn_id = guard.conn_id;
-    let _guard = guard;
+async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<TokioIo<Upgraded>>) {
+    let _guard = ConnGuard {
+        relay: Arc::clone(&relay),
+        conn_id,
+    };
+    let (sink, mut source) = stream.split();
     let (tx, rx) = mpsc::channel::<OutMsg>(CHANNEL_CAP);
     let cancel = CancellationToken::new();
     let writer_handle = tokio::spawn(writer_task(sink, rx, cancel.clone()));
@@ -702,22 +660,22 @@ where
         };
 
         match frame {
-            WsFrame::Binary(_) => break 'conn,
+            Message::Binary(_) | Message::Frame(_) => break 'conn,
 
-            WsFrame::Ping(data) => {
-                if tx.try_send(OutMsg::Pong(data)).is_err() {
+            Message::Ping(data) => {
+                if tx.try_send(OutMsg::Pong(data.to_vec())).is_err() {
                     break 'conn;
                 }
             }
 
-            WsFrame::Pong(_) => {}
+            Message::Pong(_) => {}
 
-            WsFrame::Close => {
+            Message::Close(_) => {
                 let _ = tx.try_send(OutMsg::Close);
                 break 'conn;
             }
 
-            WsFrame::Text(text) => {
+            Message::Text(text) => {
                 let arr: Vec<Value> = match serde_json::from_str::<Value>(text.as_str()).ok() {
                     Some(Value::Array(a)) if !a.is_empty() => a,
                     _ => {
@@ -994,13 +952,22 @@ async fn http_service(
     }
 
     // Reserve slot before upgrading.
-    let Some(guard) = relay.try_acquire_conn() else {
+    if relay.conn_count.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
+        relay.conn_count.fetch_sub(1, Ordering::Relaxed);
         let mut r = Response::new(Full::default());
         *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
         return Ok(r);
-    };
+    }
+
+    let conn_id = relay.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    eprintln!(
+        "conn opened conn_id={} active={}",
+        conn_id,
+        relay.conn_count.load(Ordering::Relaxed)
+    );
 
     let accept = derive_accept_key(key.as_ref().map(|k| k.as_bytes()).unwrap_or(b""));
+    let relay_clone = Arc::clone(&relay);
 
     tokio::spawn(async move {
         match hyper::upgrade::on(&mut req).await {
@@ -1011,31 +978,11 @@ async fn http_service(
                 ws_config.max_message_size = Some(MAX_FRAME);
                 let stream =
                     WebSocketStream::from_raw_socket(io, Role::Server, Some(ws_config)).await;
-                let (sink, source) = stream.split();
-                let mapped_sink = sink.with(|frame: WsFrame| {
-                    let msg = match frame {
-                        WsFrame::Text(s) => Message::Text(s.into()),
-                        WsFrame::Binary(b) => Message::Binary(b.into()),
-                        WsFrame::Ping(d) => Message::Ping(d.into()),
-                        WsFrame::Pong(d) => Message::Pong(d.into()),
-                        WsFrame::Close => Message::Close(None),
-                    };
-                    ready(Ok::<_, tokio_tungstenite::tungstenite::Error>(msg))
-                });
-                let mapped_source = source.map(|res| {
-                    res.map(|msg| match msg {
-                        Message::Text(t) => WsFrame::Text(t.to_string()),
-                        Message::Binary(b) => WsFrame::Binary(b.to_vec()),
-                        Message::Ping(d) => WsFrame::Ping(d.to_vec()),
-                        Message::Pong(d) => WsFrame::Pong(d.to_vec()),
-                        Message::Close(_) => WsFrame::Close,
-                        Message::Frame(_) => WsFrame::Binary(Vec::new()),
-                    })
-                });
-                handle_ws_stream(guard, mapped_sink, mapped_source).await;
+                handle_conn(relay_clone, conn_id, stream).await;
             }
             Err(e) => {
                 eprintln!("upgrade error: {e}");
+                relay_clone.conn_count.fetch_sub(1, Ordering::Relaxed);
             }
         }
     });

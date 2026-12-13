@@ -1818,7 +1818,6 @@ dependencies = [
  "buzz-git-gate",
  "buzz-media",
  "buzz-outbox",
- "buzz-pair-relay",
  "buzz-pubsub",
  "buzz-relay-mesh",
  "buzz-sdk",
